@@ -22,6 +22,10 @@ const defaultCatalogs = [
         uri: 'https://catalog.feedbooks.com/catalog/index.json',
     },
     {
+        title: 'Fireside Folio',
+        uri: 'https://firesidefolio.com/opds/catalog/v2',
+    },
+    {
         title: 'Internet Archive',
         uri: 'https://bookserver.archive.org/catalog/',
     },
