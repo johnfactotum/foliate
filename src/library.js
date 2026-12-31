@@ -106,6 +106,10 @@ const listBooks = function* (path) {
     const ls = utils.listDir(path, 'standard::name,time::modified')
     for (const { file, name, info } of ls) try {
         if (!/\.json$/.test(name)) continue
+        // Older versions kept the OPDS catalogs in this directory. That
+        // file is not a book: listing it shows a blank card, breaks the
+        // list view, and removing the card would delete the catalogs.
+        if (name === 'catalogs.json') continue
         const modified = new Date(info.get_attribute_uint64('time::modified') * 1000)
         yield { file, modified }
     } catch (e) {
@@ -335,6 +339,7 @@ GObject.registerClass({
         'book-info': (_, file) => {
             const books = getBooks()
             const { metadata } = books.readFile(file)
+            if (!metadata) return
             const cover = books.readCover(metadata.identifier)
             makeBookInfoWindow(this.get_root(), metadata, cover)
         },
