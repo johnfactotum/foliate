@@ -156,7 +156,7 @@ customElements.define('opds-pub-full', class extends HTMLElement {
     attributeChangedCallback(name, _, val) {
         switch (name) {
             case 'description':
-                this.#root.querySelector('iframe').src = val
+                this.#root.querySelector('iframe').srcdoc = val
                 break
             case 'progress': {
                 const progress = this.#root.querySelector('#downloading progress')
@@ -333,8 +333,7 @@ const renderContent = (value, type, baseURL) => {
     doc.head.append(meta, base)
     if (!type || type === 'text') doc.body.textContent = value
     else doc.body.innerHTML = value
-    return new Blob([new XMLSerializer().serializeToString(doc)],
-        { type: type === 'xhtml' ? MIME.XHTML : MIME.HTML })
+    return new XMLSerializer().serializeToString(doc)
 }
 
 const renderGroups = async (groups, baseURL) => (await Promise.all(groups.map(async (group, groupIndex) => {
@@ -456,10 +455,10 @@ const renderPublication = async (pub, baseURL) => {
     item.append(authors)
     authors.append(...await renderContributor(metadata.author, baseURL))
 
-    const blob = metadata[SYMBOL.CONTENT]
+    const description = metadata[SYMBOL.CONTENT]
         ? renderContent(metadata[SYMBOL.CONTENT].value, metadata[SYMBOL.CONTENT].type, baseURL)
         : metadata.description ? renderContent(metadata.description, 'html', baseURL) : null
-    if (blob) item.setAttribute('description', URL.createObjectURL(blob))
+    if (description) item.setAttribute('description', description)
 
     const actions = document.createElement('div')
     item.append(actions)
