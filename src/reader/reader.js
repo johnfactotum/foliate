@@ -76,15 +76,33 @@ const formatListNumber = (n, type) => {
             }
         return type === 'upper-roman' ? s.toUpperCase() : s
     }
+    if (type === 'decimal-leading-zero') {
+        const s = String(Math.abs(n)).padStart(2, '0')
+        return n < 0 ? `-${s}` : s
+    }
     return String(n)
 }
+
+const NUMERIC_LIST_STYLES = new Set(['decimal', 'decimal-leading-zero',
+    'lower-alpha', 'upper-alpha', 'lower-roman', 'upper-roman'])
 
 const listMarker = li => {
     const style = li.ownerDocument.defaultView
         ?.getComputedStyle?.(li).listStyleType
+        ?.replace('latin', 'alpha')
     if (style === 'none') return ''
     const parent = li.parentElement
-    if (parent?.tagName !== 'OL') return '• '
+    // The computed style is what is actually rendered, so it wins over
+    // the list element and its type attribute: CSS decimal on an
+    // <ol type=a> copies as numbers, disc on an <ol> as bullets. The
+    // type attribute is only a fallback for when no computed style is
+    // available, since engines map it to list-style-type themselves.
+    let type
+    if (NUMERIC_LIST_STYLES.has(style)) type = style
+    else if (['disc', 'circle', 'square'].includes(style)) return '• '
+    else if (parent?.tagName !== 'OL') return '• '
+    else type = { a: 'lower-alpha', A: 'upper-alpha', i: 'lower-roman',
+        I: 'upper-roman' }[parent.getAttribute('type')] ?? 'decimal'
     const siblings = [...parent.children].filter(el => el.tagName === 'LI')
     const reversed = parent.hasAttribute('reversed')
     const start = parseInt(parent.getAttribute('start'), 10)
@@ -97,10 +115,6 @@ const listMarker = li => {
         if (sibling === li) break
         counter += reversed ? -1 : 1
     }
-    const type = ['lower-alpha', 'upper-alpha', 'lower-roman', 'upper-roman']
-        .includes(style) ? style
-        : { a: 'lower-alpha', A: 'upper-alpha', i: 'lower-roman',
-            I: 'upper-roman' }[parent.getAttribute('type')] ?? 'decimal'
     return `${formatListNumber(counter, type)}. `
 }
 
@@ -161,6 +175,17 @@ const getCopyText = (range, fallback) => {
             '  '.repeat(Math.max(depth - 1, 0)) + marker)
         .join('\n')
     let itemIndex = 0
+    // True while the current line holds only a marker (and its indent),
+    // so a block first child such as <li><p>Alpha</p></li> keeps its
+    // text on the marker's line instead of starting a new one. <pre>
+    // and tables still start below the marker, since their first line
+    // has its own layout. Ancestor markers seed this the same way.
+    let markerPending = ancestors.length > 0
+    // Where <pre> text landed in the output, so the edge trim below
+    // can tell blank lines that are <pre> content from the newlines
+    // added around blocks.
+    let firstPreStart = null
+    let lastPreEnd = null
     const newline = inPre => {
         if (!out || out.endsWith('\n')) return
         // Drop spaces the source formatting left at the end of a line,
@@ -171,8 +196,11 @@ const getCopyText = (range, fallback) => {
     }
     const walk = (node, inPre) => {
         if (node.nodeType === Node.TEXT_NODE) {
-            if (inPre) out += node.nodeValue
-            else {
+            if (inPre) {
+                if (firstPreStart === null) firstPreStart = out.length
+                out += node.nodeValue
+                lastPreEnd = out.length
+            } else {
                 // Collapse ASCII whitespace only, as rendering does;
                 // \s would also eat non-breaking spaces.
                 let text = node.nodeValue.replace(/[ \t\r\n\f]+/g, ' ')
@@ -180,6 +208,7 @@ const getCopyText = (range, fallback) => {
                     text = text.replace(/^ +/, '')
                 out += text
             }
+            if (/\S/.test(node.nodeValue)) markerPending = false
             return
         }
         if (node.nodeType !== Node.ELEMENT_NODE
@@ -188,27 +217,41 @@ const getCopyText = (range, fallback) => {
         if (tag === 'SCRIPT' || tag === 'STYLE') return
         if (tag === 'BR') {
             out += '\n'
+            markerPending = false
             return
         }
         if (tag === 'LI') {
             const { marker, depth } = markers[itemIndex++]
             newline(inPre)
             out += '  '.repeat(Math.max(depth - 1, 0)) + marker
+            markerPending = true
             for (const child of node.childNodes) walk(child, inPre)
             newline(inPre)
             return
         }
         const block = BLOCK_ELEMENTS.has(tag)
         const childPre = inPre || tag === 'PRE'
-        if (block) newline(inPre)
+        if (block && !(markerPending && tag !== 'PRE' && tag !== 'TABLE'))
+            newline(inPre)
+        // A block that started below the marker, or any block inside
+        // <pre>, ends the marker's line for what follows. A block that
+        // stayed on the marker's line and held no text (an empty first
+        // paragraph) does not, so the next block still joins it.
+        if (tag === 'PRE' || tag === 'TABLE') markerPending = false
         for (const child of node.childNodes) walk(child, childPre)
         if (tag === 'TD' || tag === 'TH') out += '\t'
-        if (block) newline(childPre)
+        if (block && !markerPending) newline(childPre)
     }
     walk(fragment, false)
-    // Only the newlines added around blocks are trimmed from the
-    // edges; indentation and blank lines inside <pre> stay as copied.
-    return out.replace(/^\n+/, '').replace(/\n+$/, '') || fallback
+    // Trim only the newlines added around blocks from the edges.
+    // Blank lines at the edge of a <pre> are content and stay: the
+    // leading trim stops where the first <pre> text begins, and the
+    // trailing trim stops where the last <pre> text ends.
+    const lead = out.match(/^\n+/)?.[0].length ?? 0
+    const trail = out.match(/\n+$/)?.[0].length ?? 0
+    const start = Math.min(lead, firstPreStart ?? lead)
+    const end = Math.max(out.length - trail, lastPreEnd ?? out.length - trail)
+    return out.slice(start, end) || fallback
 }
 
 const getCSS = ({
