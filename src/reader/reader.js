@@ -83,6 +83,13 @@ const formatListNumber = (n, type) => {
     return String(n)
 }
 
+// EPUB chapters are XHTML, where tagName keeps the authored case and any
+// namespace prefix (`li`, `x:li`) instead of HTML's upper-case form.
+// Compare the lower-cased localName so both documents match.
+const localTagName = node => node?.localName?.toLowerCase()
+const listItemsIn = root => [...root.querySelectorAll('*')]
+    .filter(el => localTagName(el) === 'li')
+
 const NUMERIC_LIST_STYLES = new Set(['decimal', 'decimal-leading-zero',
     'lower-alpha', 'upper-alpha', 'lower-roman', 'upper-roman'])
 
@@ -100,10 +107,10 @@ const listMarker = li => {
     let type
     if (NUMERIC_LIST_STYLES.has(style)) type = style
     else if (['disc', 'circle', 'square'].includes(style)) return '• '
-    else if (parent?.tagName !== 'OL') return '• '
+    else if (localTagName(parent) !== 'ol') return '• '
     else type = { a: 'lower-alpha', A: 'upper-alpha', i: 'lower-roman',
         I: 'upper-roman' }[parent.getAttribute('type')] ?? 'decimal'
-    const siblings = [...parent.children].filter(el => el.tagName === 'LI')
+    const siblings = [...parent.children].filter(el => localTagName(el) === 'li')
     const reversed = parent.hasAttribute('reversed')
     const start = parseInt(parent.getAttribute('start'), 10)
     let counter = Number.isNaN(start)
@@ -118,10 +125,10 @@ const listMarker = li => {
     return `${formatListNumber(counter, type)}. `
 }
 
-const BLOCK_ELEMENTS = new Set(['ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE',
-    'DIV', 'DL', 'DT', 'DD', 'FIELDSET', 'FIGCAPTION', 'FIGURE', 'FOOTER',
-    'FORM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'HR', 'MAIN',
-    'NAV', 'P', 'PRE', 'SECTION', 'TABLE', 'TR'])
+const BLOCK_ELEMENTS = new Set(['address', 'article', 'aside', 'blockquote',
+    'div', 'dl', 'dt', 'dd', 'fieldset', 'figcaption', 'figure', 'footer',
+    'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'main',
+    'nav', 'p', 'pre', 'section', 'table', 'tr'])
 
 const getCopyText = (range, fallback) => {
     const doc = range.startContainer.ownerDocument
@@ -134,14 +141,15 @@ const getCopyText = (range, fallback) => {
     // selection starts inside a nested list: the ancestor item's
     // (blank) marker would land on the first cloned item and each
     // following item would get its predecessor's number.
-    const items = [...doc.querySelectorAll('li')].filter(li =>
+    const allItems = listItemsIn(doc)
+    const items = allItems.filter(li =>
         range.intersectsNode(li) && li !== common && common.contains(li))
-    if (items.length !== fragment.querySelectorAll('li').length)
+    if (items.length !== listItemsIn(fragment).length)
         return fallback
     const depthOf = li => {
         let depth = 0
         for (let el = li.parentElement; el; el = el.parentElement)
-            if (el.tagName === 'OL' || el.tagName === 'UL') depth++
+            if (localTagName(el) === 'ol' || localTagName(el) === 'ul') depth++
         return depth
     }
     // A marker belongs to the copy only if the start of its item is
@@ -165,7 +173,7 @@ const getCopyText = (range, fallback) => {
     // the selection starts at the very beginning of (for example a
     // selection of a single item's text, or of an item together with
     // its nested list) still contributes its marker.
-    const ancestors = [...doc.querySelectorAll('li')]
+    const ancestors = allItems
         .filter(li => li.contains(range.startContainer) && !items.includes(li))
         .map(li => ({ marker: markerFor(li), depth: depthOf(li) }))
         .filter(({ marker }) => marker)
@@ -213,14 +221,14 @@ const getCopyText = (range, fallback) => {
         }
         if (node.nodeType !== Node.ELEMENT_NODE
             && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return
-        const tag = node.tagName
-        if (tag === 'SCRIPT' || tag === 'STYLE') return
-        if (tag === 'BR') {
+        const tag = localTagName(node)
+        if (tag === 'script' || tag === 'style') return
+        if (tag === 'br') {
             out += '\n'
             markerPending = false
             return
         }
-        if (tag === 'LI') {
+        if (tag === 'li') {
             const { marker, depth } = markers[itemIndex++]
             newline(inPre)
             out += '  '.repeat(Math.max(depth - 1, 0)) + marker
@@ -230,16 +238,16 @@ const getCopyText = (range, fallback) => {
             return
         }
         const block = BLOCK_ELEMENTS.has(tag)
-        const childPre = inPre || tag === 'PRE'
-        if (block && !(markerPending && tag !== 'PRE' && tag !== 'TABLE'))
+        const childPre = inPre || tag === 'pre'
+        if (block && !(markerPending && tag !== 'pre' && tag !== 'table'))
             newline(inPre)
         // A block that started below the marker, or any block inside
         // <pre>, ends the marker's line for what follows. A block that
         // stayed on the marker's line and held no text (an empty first
         // paragraph) does not, so the next block still joins it.
-        if (tag === 'PRE' || tag === 'TABLE') markerPending = false
+        if (tag === 'pre' || tag === 'table') markerPending = false
         for (const child of node.childNodes) walk(child, childPre)
-        if (tag === 'TD' || tag === 'TH') out += '\t'
+        if (tag === 'td' || tag === 'th') out += '\t'
         if (block && !markerPending) newline(childPre)
     }
     walk(fragment, false)
