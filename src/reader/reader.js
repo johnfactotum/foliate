@@ -48,6 +48,130 @@ const getHTML = async range => {
     return new XMLSerializer().serializeToString(fragment)
 }
 
+// Selection.toString() drops list markers, since they are generated
+// content rather than text in the document. When a selection contains
+// list items, build the plain text from the cloned fragment instead and
+// put the markers back. Other selections keep the existing text.
+const formatListNumber = (n, type) => {
+    if (type === 'lower-alpha' || type === 'upper-alpha') {
+        if (n <= 0) return String(n)
+        let s = ''
+        while (n > 0) {
+            n--
+            s = String.fromCharCode(97 + n % 26) + s
+            n = Math.floor(n / 26)
+        }
+        return type === 'upper-alpha' ? s.toUpperCase() : s
+    }
+    if (type === 'lower-roman' || type === 'upper-roman') {
+        if (n <= 0 || n >= 4000) return String(n)
+        const table = [[1000, 'm'], [900, 'cm'], [500, 'd'], [400, 'cd'],
+            [100, 'c'], [90, 'xc'], [50, 'l'], [40, 'xl'], [10, 'x'],
+            [9, 'ix'], [5, 'v'], [4, 'iv'], [1, 'i']]
+        let s = ''
+        for (const [value, numeral] of table)
+            while (n >= value) {
+                s += numeral
+                n -= value
+            }
+        return type === 'upper-roman' ? s.toUpperCase() : s
+    }
+    return String(n)
+}
+
+const listMarker = li => {
+    const style = li.ownerDocument.defaultView
+        ?.getComputedStyle?.(li).listStyleType
+    if (style === 'none') return ''
+    const parent = li.parentElement
+    if (parent?.tagName !== 'OL') return '• '
+    const siblings = [...parent.children].filter(el => el.tagName === 'LI')
+    const reversed = parent.hasAttribute('reversed')
+    const start = parseInt(parent.getAttribute('start'), 10)
+    let counter = Number.isNaN(start)
+        ? reversed ? siblings.length : 1
+        : start
+    for (const sibling of siblings) {
+        const value = parseInt(sibling.getAttribute('value'), 10)
+        if (!Number.isNaN(value)) counter = value
+        if (sibling === li) break
+        counter += reversed ? -1 : 1
+    }
+    const type = ['lower-alpha', 'upper-alpha', 'lower-roman', 'upper-roman']
+        .includes(style) ? style
+        : { a: 'lower-alpha', A: 'upper-alpha', i: 'lower-roman',
+            I: 'upper-roman' }[parent.getAttribute('type')] ?? 'decimal'
+    return `${formatListNumber(counter, type)}. `
+}
+
+const BLOCK_ELEMENTS = new Set(['ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE',
+    'DIV', 'DL', 'DT', 'DD', 'FIELDSET', 'FIGCAPTION', 'FIGURE', 'FOOTER',
+    'FORM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'HR', 'MAIN',
+    'NAV', 'P', 'PRE', 'SECTION', 'TABLE', 'TR'])
+
+const getCopyText = (range, fallback) => {
+    const doc = range.startContainer.ownerDocument
+    const items = [...doc.querySelectorAll('li')]
+        .filter(li => range.intersectsNode(li))
+    if (!items.length) return fallback
+    // A marker belongs to the copy only if the start of its item is
+    // selected; a selection beginning inside an item starts mid-item.
+    const markers = items.map((li, i) => {
+        let depth = 0
+        for (let el = li.parentElement; el; el = el.parentElement)
+            if (el.tagName === 'OL' || el.tagName === 'UL') depth++
+        if (i === 0 && li.contains(range.startContainer)) {
+            const itemRange = doc.createRange()
+            itemRange.selectNodeContents(li)
+            if (range.compareBoundaryPoints(Range.START_TO_START, itemRange) > 0)
+                return { marker: '', depth }
+        }
+        return { marker: listMarker(li), depth }
+    })
+    let out = ''
+    let itemIndex = 0
+    const newline = () => {
+        if (out && !out.endsWith('\n')) out += '\n'
+    }
+    const walk = (node, inPre) => {
+        if (node.nodeType === Node.TEXT_NODE) {
+            if (inPre) out += node.nodeValue
+            else {
+                let text = node.nodeValue.replace(/\s+/g, ' ')
+                if (!out || out.endsWith('\n') || out.endsWith(' '))
+                    text = text.replace(/^ +/, '')
+                out += text
+            }
+            return
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE
+            && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return
+        const tag = node.tagName
+        if (tag === 'SCRIPT' || tag === 'STYLE') return
+        if (tag === 'BR') {
+            out += '\n'
+            return
+        }
+        if (tag === 'LI') {
+            const { marker, depth } = markers[itemIndex++] ?? { marker: '', depth: 1 }
+            newline()
+            out += '  '.repeat(Math.max(depth - 1, 0)) + marker
+            for (const child of node.childNodes) walk(child, inPre)
+            newline()
+            return
+        }
+        const block = BLOCK_ELEMENTS.has(tag)
+        if (block) newline()
+        for (const child of node.childNodes)
+            walk(child, inPre || tag === 'PRE')
+        if (tag === 'TD' || tag === 'TH') out += '\t'
+        if (block) newline()
+    }
+    walk(range.cloneContents(), false)
+    return out.split('\n').map(line => line.trimEnd()).join('\n')
+        .replace(/\n{3,}/g, '\n\n').trim() || fallback
+}
+
 const getCSS = ({
     lineHeight, justify, hyphenate, invert, theme, overrideFont, userStylesheet,
     mediaActiveClass,
@@ -410,7 +534,8 @@ class Reader {
         globalThis.showSelection({ type: 'selection', text, content, lang, value, pos }).then(action => {
             switch (action) {
                 case 'copy': getHTML(range).then(html =>
-                    emit({ type: 'selection', action, text, html }))
+                    emit({ type: 'selection', action,
+                        text: getCopyText(range, text), html }))
                     break
                 case 'copy-citation':
                     emit({ type: 'selection', action, text, value,
