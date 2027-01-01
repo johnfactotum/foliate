@@ -48,6 +48,220 @@ const getHTML = async range => {
     return new XMLSerializer().serializeToString(fragment)
 }
 
+// Selection.toString() drops list markers, since they are generated
+// content rather than text in the document. When a selection contains
+// list items, build the plain text from the cloned fragment instead and
+// put the markers back. Other selections keep the existing text.
+const formatListNumber = (n, type) => {
+    if (type === 'lower-alpha' || type === 'upper-alpha') {
+        if (n <= 0) return String(n)
+        let s = ''
+        while (n > 0) {
+            n--
+            s = String.fromCharCode(97 + n % 26) + s
+            n = Math.floor(n / 26)
+        }
+        return type === 'upper-alpha' ? s.toUpperCase() : s
+    }
+    if (type === 'lower-roman' || type === 'upper-roman') {
+        if (n <= 0 || n >= 4000) return String(n)
+        const table = [[1000, 'm'], [900, 'cm'], [500, 'd'], [400, 'cd'],
+            [100, 'c'], [90, 'xc'], [50, 'l'], [40, 'xl'], [10, 'x'],
+            [9, 'ix'], [5, 'v'], [4, 'iv'], [1, 'i']]
+        let s = ''
+        for (const [value, numeral] of table)
+            while (n >= value) {
+                s += numeral
+                n -= value
+            }
+        return type === 'upper-roman' ? s.toUpperCase() : s
+    }
+    if (type === 'decimal-leading-zero') {
+        const s = String(Math.abs(n)).padStart(2, '0')
+        return n < 0 ? `-${s}` : s
+    }
+    return String(n)
+}
+
+// EPUB chapters are XHTML, where tagName keeps the authored case and any
+// namespace prefix (`li`, `x:li`) instead of HTML's upper-case form.
+// Compare the lower-cased localName so both documents match.
+const localTagName = node => node?.localName?.toLowerCase()
+const listItemsIn = root => [...root.querySelectorAll('*')]
+    .filter(el => localTagName(el) === 'li')
+
+const NUMERIC_LIST_STYLES = new Set(['decimal', 'decimal-leading-zero',
+    'lower-alpha', 'upper-alpha', 'lower-roman', 'upper-roman'])
+
+const listMarker = li => {
+    const style = li.ownerDocument.defaultView
+        ?.getComputedStyle?.(li).listStyleType
+        ?.replace('latin', 'alpha')
+    if (style === 'none') return ''
+    const parent = li.parentElement
+    // The computed style is what is actually rendered, so it wins over
+    // the list element and its type attribute: CSS decimal on an
+    // <ol type=a> copies as numbers, disc on an <ol> as bullets. The
+    // type attribute is only a fallback for when no computed style is
+    // available, since engines map it to list-style-type themselves.
+    let type
+    if (NUMERIC_LIST_STYLES.has(style)) type = style
+    else if (['disc', 'circle', 'square'].includes(style)) return '• '
+    else if (localTagName(parent) !== 'ol') return '• '
+    else type = { a: 'lower-alpha', A: 'upper-alpha', i: 'lower-roman',
+        I: 'upper-roman' }[parent.getAttribute('type')] ?? 'decimal'
+    const siblings = [...parent.children].filter(el => localTagName(el) === 'li')
+    const reversed = parent.hasAttribute('reversed')
+    const start = parseInt(parent.getAttribute('start'), 10)
+    let counter = Number.isNaN(start)
+        ? reversed ? siblings.length : 1
+        : start
+    for (const sibling of siblings) {
+        const value = parseInt(sibling.getAttribute('value'), 10)
+        if (!Number.isNaN(value)) counter = value
+        if (sibling === li) break
+        counter += reversed ? -1 : 1
+    }
+    return `${formatListNumber(counter, type)}. `
+}
+
+const BLOCK_ELEMENTS = new Set(['address', 'article', 'aside', 'blockquote',
+    'div', 'dl', 'dt', 'dd', 'fieldset', 'figcaption', 'figure', 'footer',
+    'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'main',
+    'nav', 'p', 'pre', 'section', 'table', 'tr'])
+
+const getCopyText = (range, fallback) => {
+    const doc = range.startContainer.ownerDocument
+    const fragment = range.cloneContents()
+    const common = range.commonAncestorContainer
+    // cloneContents() omits ancestors of the common ancestor, so the
+    // list items in the fragment are exactly the intersecting items
+    // below it, in document order. Mapping markers over every
+    // intersecting item instead would shift them whenever the
+    // selection starts inside a nested list: the ancestor item's
+    // (blank) marker would land on the first cloned item and each
+    // following item would get its predecessor's number.
+    const allItems = listItemsIn(doc)
+    const items = allItems.filter(li =>
+        range.intersectsNode(li) && li !== common && common.contains(li))
+    if (items.length !== listItemsIn(fragment).length)
+        return fallback
+    const depthOf = li => {
+        let depth = 0
+        for (let el = li.parentElement; el; el = el.parentElement)
+            if (localTagName(el) === 'ol' || localTagName(el) === 'ul') depth++
+        return depth
+    }
+    // A marker belongs to the copy only if the start of its item is
+    // selected. Comparing boundary points is not enough for that: a
+    // range starting at offset 0 of an item's first text node sits
+    // after the item's own start boundary, yet it is at the logical
+    // beginning of the item. So check whether any non-whitespace
+    // content of the item precedes the selection instead.
+    const markerFor = li => {
+        if (li.contains(range.startContainer)) {
+            const prefix = doc.createRange()
+            prefix.selectNodeContents(li)
+            prefix.setEnd(range.startContainer, range.startOffset)
+            if (/\S/.test(prefix.cloneContents().textContent)) return ''
+        }
+        return listMarker(li)
+    }
+    const markers = items.map(li =>
+        ({ marker: markerFor(li), depth: depthOf(li) }))
+    // Ancestor items are not in the fragment, but one whose content
+    // the selection starts at the very beginning of (for example a
+    // selection of a single item's text, or of an item together with
+    // its nested list) still contributes its marker.
+    const ancestors = allItems
+        .filter(li => li.contains(range.startContainer) && !items.includes(li))
+        .map(li => ({ marker: markerFor(li), depth: depthOf(li) }))
+        .filter(({ marker }) => marker)
+    if (!markers.length && !ancestors.length) return fallback
+    let out = ancestors
+        .map(({ marker, depth }) =>
+            '  '.repeat(Math.max(depth - 1, 0)) + marker)
+        .join('\n')
+    let itemIndex = 0
+    // True while the current line holds only a marker (and its indent),
+    // so a block first child such as <li><p>Alpha</p></li> keeps its
+    // text on the marker's line instead of starting a new one. <pre>
+    // and tables still start below the marker, since their first line
+    // has its own layout. Ancestor markers seed this the same way.
+    let markerPending = ancestors.length > 0
+    // Where <pre> text landed in the output, so the edge trim below
+    // can tell blank lines that are <pre> content from the newlines
+    // added around blocks.
+    let firstPreStart = null
+    let lastPreEnd = null
+    const newline = inPre => {
+        if (!out || out.endsWith('\n')) return
+        // Drop spaces the source formatting left at the end of a line,
+        // but never inside <pre>, where they are content. Non-breaking
+        // spaces are content everywhere and are kept.
+        if (!inPre) out = out.replace(/ +$/, '')
+        out += '\n'
+    }
+    const walk = (node, inPre) => {
+        if (node.nodeType === Node.TEXT_NODE) {
+            if (inPre) {
+                if (firstPreStart === null) firstPreStart = out.length
+                out += node.nodeValue
+                lastPreEnd = out.length
+            } else {
+                // Collapse ASCII whitespace only, as rendering does;
+                // \s would also eat non-breaking spaces.
+                let text = node.nodeValue.replace(/[ \t\r\n\f]+/g, ' ')
+                if (!out || out.endsWith('\n') || out.endsWith(' '))
+                    text = text.replace(/^ +/, '')
+                out += text
+            }
+            if (/\S/.test(node.nodeValue)) markerPending = false
+            return
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE
+            && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return
+        const tag = localTagName(node)
+        if (tag === 'script' || tag === 'style') return
+        if (tag === 'br') {
+            out += '\n'
+            markerPending = false
+            return
+        }
+        if (tag === 'li') {
+            const { marker, depth } = markers[itemIndex++]
+            newline(inPre)
+            out += '  '.repeat(Math.max(depth - 1, 0)) + marker
+            markerPending = true
+            for (const child of node.childNodes) walk(child, inPre)
+            newline(inPre)
+            return
+        }
+        const block = BLOCK_ELEMENTS.has(tag)
+        const childPre = inPre || tag === 'pre'
+        if (block && !(markerPending && tag !== 'pre' && tag !== 'table'))
+            newline(inPre)
+        // A block that started below the marker, or any block inside
+        // <pre>, ends the marker's line for what follows. A block that
+        // stayed on the marker's line and held no text (an empty first
+        // paragraph) does not, so the next block still joins it.
+        if (tag === 'pre' || tag === 'table') markerPending = false
+        for (const child of node.childNodes) walk(child, childPre)
+        if (tag === 'td' || tag === 'th') out += '\t'
+        if (block && !markerPending) newline(childPre)
+    }
+    walk(fragment, false)
+    // Trim only the newlines added around blocks from the edges.
+    // Blank lines at the edge of a <pre> are content and stay: the
+    // leading trim stops where the first <pre> text begins, and the
+    // trailing trim stops where the last <pre> text ends.
+    const lead = out.match(/^\n+/)?.[0].length ?? 0
+    const trail = out.match(/\n+$/)?.[0].length ?? 0
+    const start = Math.min(lead, firstPreStart ?? lead)
+    const end = Math.max(out.length - trail, lastPreEnd ?? out.length - trail)
+    return out.slice(start, end) || fallback
+}
+
 const getCSS = ({
     lineHeight, justify, hyphenate, invert, theme, overrideFont, userStylesheet,
     mediaActiveClass,
@@ -410,7 +624,8 @@ class Reader {
         globalThis.showSelection({ type: 'selection', text, content, lang, value, pos }).then(action => {
             switch (action) {
                 case 'copy': getHTML(range).then(html =>
-                    emit({ type: 'selection', action, text, html }))
+                    emit({ type: 'selection', action,
+                        text: getCopyText(range, text), html }))
                     break
                 case 'copy-citation':
                     emit({ type: 'selection', action, text, value,
