@@ -111,33 +111,71 @@ const BLOCK_ELEMENTS = new Set(['ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE',
 
 const getCopyText = (range, fallback) => {
     const doc = range.startContainer.ownerDocument
-    const items = [...doc.querySelectorAll('li')]
-        .filter(li => range.intersectsNode(li))
-    if (!items.length) return fallback
-    // A marker belongs to the copy only if the start of its item is
-    // selected; a selection beginning inside an item starts mid-item.
-    const markers = items.map((li, i) => {
+    const fragment = range.cloneContents()
+    const common = range.commonAncestorContainer
+    // cloneContents() omits ancestors of the common ancestor, so the
+    // list items in the fragment are exactly the intersecting items
+    // below it, in document order. Mapping markers over every
+    // intersecting item instead would shift them whenever the
+    // selection starts inside a nested list: the ancestor item's
+    // (blank) marker would land on the first cloned item and each
+    // following item would get its predecessor's number.
+    const items = [...doc.querySelectorAll('li')].filter(li =>
+        range.intersectsNode(li) && li !== common && common.contains(li))
+    if (items.length !== fragment.querySelectorAll('li').length)
+        return fallback
+    const depthOf = li => {
         let depth = 0
         for (let el = li.parentElement; el; el = el.parentElement)
             if (el.tagName === 'OL' || el.tagName === 'UL') depth++
-        if (i === 0 && li.contains(range.startContainer)) {
-            const itemRange = doc.createRange()
-            itemRange.selectNodeContents(li)
-            if (range.compareBoundaryPoints(Range.START_TO_START, itemRange) > 0)
-                return { marker: '', depth }
+        return depth
+    }
+    // A marker belongs to the copy only if the start of its item is
+    // selected. Comparing boundary points is not enough for that: a
+    // range starting at offset 0 of an item's first text node sits
+    // after the item's own start boundary, yet it is at the logical
+    // beginning of the item. So check whether any non-whitespace
+    // content of the item precedes the selection instead.
+    const markerFor = li => {
+        if (li.contains(range.startContainer)) {
+            const prefix = doc.createRange()
+            prefix.selectNodeContents(li)
+            prefix.setEnd(range.startContainer, range.startOffset)
+            if (/\S/.test(prefix.cloneContents().textContent)) return ''
         }
-        return { marker: listMarker(li), depth }
-    })
-    let out = ''
+        return listMarker(li)
+    }
+    const markers = items.map(li =>
+        ({ marker: markerFor(li), depth: depthOf(li) }))
+    // Ancestor items are not in the fragment, but one whose content
+    // the selection starts at the very beginning of (for example a
+    // selection of a single item's text, or of an item together with
+    // its nested list) still contributes its marker.
+    const ancestors = [...doc.querySelectorAll('li')]
+        .filter(li => li.contains(range.startContainer) && !items.includes(li))
+        .map(li => ({ marker: markerFor(li), depth: depthOf(li) }))
+        .filter(({ marker }) => marker)
+    if (!markers.length && !ancestors.length) return fallback
+    let out = ancestors
+        .map(({ marker, depth }) =>
+            '  '.repeat(Math.max(depth - 1, 0)) + marker)
+        .join('\n')
     let itemIndex = 0
-    const newline = () => {
-        if (out && !out.endsWith('\n')) out += '\n'
+    const newline = inPre => {
+        if (!out || out.endsWith('\n')) return
+        // Drop spaces the source formatting left at the end of a line,
+        // but never inside <pre>, where they are content. Non-breaking
+        // spaces are content everywhere and are kept.
+        if (!inPre) out = out.replace(/ +$/, '')
+        out += '\n'
     }
     const walk = (node, inPre) => {
         if (node.nodeType === Node.TEXT_NODE) {
             if (inPre) out += node.nodeValue
             else {
-                let text = node.nodeValue.replace(/\s+/g, ' ')
+                // Collapse ASCII whitespace only, as rendering does;
+                // \s would also eat non-breaking spaces.
+                let text = node.nodeValue.replace(/[ \t\r\n\f]+/g, ' ')
                 if (!out || out.endsWith('\n') || out.endsWith(' '))
                     text = text.replace(/^ +/, '')
                 out += text
@@ -153,23 +191,24 @@ const getCopyText = (range, fallback) => {
             return
         }
         if (tag === 'LI') {
-            const { marker, depth } = markers[itemIndex++] ?? { marker: '', depth: 1 }
-            newline()
+            const { marker, depth } = markers[itemIndex++]
+            newline(inPre)
             out += '  '.repeat(Math.max(depth - 1, 0)) + marker
             for (const child of node.childNodes) walk(child, inPre)
-            newline()
+            newline(inPre)
             return
         }
         const block = BLOCK_ELEMENTS.has(tag)
-        if (block) newline()
-        for (const child of node.childNodes)
-            walk(child, inPre || tag === 'PRE')
+        const childPre = inPre || tag === 'PRE'
+        if (block) newline(inPre)
+        for (const child of node.childNodes) walk(child, childPre)
         if (tag === 'TD' || tag === 'TH') out += '\t'
-        if (block) newline()
+        if (block) newline(childPre)
     }
-    walk(range.cloneContents(), false)
-    return out.split('\n').map(line => line.trimEnd()).join('\n')
-        .replace(/\n{3,}/g, '\n\n').trim() || fallback
+    walk(fragment, false)
+    // Only the newlines added around blocks are trimmed from the
+    // edges; indentation and blank lines inside <pre> stay as copied.
+    return out.replace(/^\n+/, '').replace(/\n+$/, '') || fallback
 }
 
 const getCSS = ({
